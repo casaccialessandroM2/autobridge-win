@@ -1,0 +1,48 @@
+{
+  "productName": "AutoBridge Win",
+  "version": "0.1.0",
+  "identifier": "com.autobridge.win",
+  "build": {
+    "beforeDevCommand": "npm run dev",
+    "devUrl": "http://localhost:1420",
+    "beforeBuildCommand": "npm run build",
+    "frontendDist": "../dist"
+  },
+  "app": {
+    "windows": [
+      {
+        "label": "main",
+        "title": "AutoBridge Win",
+        "width": 440,
+        "height": 720,
+        "minWidth": 400,
+        "minHeight": 620,
+        "resizable": true,
+        "fullscreen": false
+      }
+    ],
+    "security": {
+      "csp": null
+    }
+  },
+  "bundle": {
+    "active": true,
+    "targets": ["nsis", "msi"],
+    "resources": ["resources/enet_dhcpd.exe"],
+    "publisher": "Alessandro Casaccia",
+    "copyright": "© 2026 Alessandro Casaccia. Tutti i diritti riservati.",
+    "shortDescription": "Bridge ENET BMW per diagnosi remota ISTA (Windows)",
+    "longDescription": "AutoBridge Win collega la BMW via cavo ENET a un tecnico remoto attraverso un tunnel relay. © 2026 Alessandro Casaccia.",
+    "icon": [
+      "icons/32x32.png",
+      "icons/128x128.png",
+      "icons/128x128@2x.png",
+      "icons/icon.icns",
+      "icons/icon.ico"
+    ],
+    "windows": {
+      "certificateThumbprint": null,
+      "digestAlgorithm": "sha256"
+    }
+  }
+}

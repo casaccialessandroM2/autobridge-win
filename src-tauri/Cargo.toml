@@ -1,0 +1,39 @@
+[package]
+name = "autobridge-win"
+version = "0.1.0"
+description = "AutoBridge Win — ENET/DoIP Bridge for Windows (client lato auto)"
+authors = ["Alessandro Casaccia"]
+license = "MIT"
+edition = "2021"
+rust-version = "1.77.2"
+
+[lib]
+name = "autobridge_win_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[[bin]]
+name = "autobridge-win"
+path = "src/main.rs"
+
+# ── Build dependencies ────────────────────────────────────────────────────────
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+# ── Runtime dependencies ──────────────────────────────────────────────────────
+[dependencies]
+tauri        = { version = "2", features = [] }
+serde        = { version = "1", features = ["derive"] }
+serde_json   = "1"
+
+# Async runtime + networking
+tokio            = { version = "1", features = ["full"] }
+tokio-tungstenite = { version = "0.21", features = ["native-tls"] }
+futures-util     = { version = "0.3" }
+
+# Network interface enumeration
+if-addrs = "0.10"
+
+# Utilities
+chrono = { version = "0.4", features = ["serde"] }
+log    = "0.4"
+base64 = { version = "0.22", features = [] }
