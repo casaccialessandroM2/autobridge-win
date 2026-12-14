@@ -87,7 +87,16 @@ pub async fn run(
     let vin       = state.vin.lock().await.clone().unwrap_or_default();
 
     // IP locale dell'interfaccia ENET (per il bind UDP).
-    let local_ip = state.enet_status.lock().await.ip.clone();
+    let mut local_ip = state.enet_status.lock().await.ip.clone();
+    // Auto non ancora rilevata all'avvio ma rete ENET già configurata dal
+    // daemon: usa comunque 10.42.0.1, altrimenti la discovery di ISTA partirebbe
+    // in broadcast sulla scheda internet (Wi-Fi) e l'auto non la vedrebbe mai.
+    if local_ip.is_empty() {
+        let has_enet = if_addrs::get_if_addrs()
+            .map(|v| v.iter().any(|i| i.ip().to_string() == "10.42.0.1"))
+            .unwrap_or(false);
+        if has_enet { local_ip = "10.42.0.1".to_string(); }
+    }
 
     // ── Registrazione sul relay ────────────────────────────────────────────
     state.log(&app, LogEntry::info(format!("Connessione al relay: {relay_url}"))).await;
@@ -384,37 +393,58 @@ async fn bmw_tcp_loop(
     app:           AppHandle,
     state:         Arc<AppState>,
 ) {
+    // Dato di ISTA in attesa di una connessione riuscita: NON va perso se il
+    // gateway non è ancora noto o il primo tentativo TCP fallisce.
+    let mut pending: Option<Vec<u8>> = None;
     loop {
         if shutdown.load(Ordering::Relaxed) { return; }
 
         // LAZY: attendi il PRIMO dato da inviare (richiesta ISTA) prima di aprire
         // la TCP. Evita connessioni inattive che la centralina chiude di continuo
         // (loop di riconnessione + possibile lockout del gateway).
-        let first = tokio::select! {
-            d = to_bmw_rx.recv() => d,
-            _ = tokio::time::sleep(Duration::from_millis(500)) => continue,
-        };
-        let first = match first {
+        let first = match pending.take() {
             Some(b) => b,
-            None => { shutdown.store(true, Ordering::Relaxed); return; }
+            None => {
+                let d = tokio::select! {
+                    d = to_bmw_rx.recv() => d,
+                    _ = tokio::time::sleep(Duration::from_millis(500)) => continue,
+                };
+                match d {
+                    Some(b) => b,
+                    None => { shutdown.store(true, Ordering::Relaxed); return; }
+                }
+            }
         };
 
-        // Risolvi l'IP: gateway appreso da discovery, altrimenti fallback
-        // (che ora è il gateway diagnostico corretto trovato via sonda UDS).
-        let ip = { gateway.lock().await.clone().unwrap_or_else(|| fallback.clone()) };
-        if ip.is_empty() { continue; }
+        // Risolvi l'IP. Il gateway appreso dalla discovery vince, TRANNE il nodo
+        // TI 10.42.0.10 (accetta la TCP ma la resetta) quando la sonda UDS ha già
+        // trovato il gateway diagnostico vero (fallback).
+        let learned = gateway.lock().await.clone();
+        let ip = match learned {
+            Some(l) if !(l == "10.42.0.10" && !fallback.is_empty()) => l,
+            _ => fallback.clone(),
+        };
+        if ip.is_empty() {
+            pending = Some(first);
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            continue;
+        }
         let addr = format!("{ip}:{tcp_port}");
 
         let stream = match timeout(Duration::from_secs(5), TcpStream::connect(&addr)).await {
             Ok(Ok(s)) => s,
-            _ => { tokio::time::sleep(Duration::from_secs(1)).await; continue; }
+            _ => {
+                pending = Some(first);
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                continue;
+            }
         };
         let _ = stream.set_nodelay(true);
         state.log(&app, LogEntry::info(format!("BMW TCP connessa: {addr}"))).await;
         let (mut rx, mut tx) = stream.into_split();
 
         // Invia subito il dato che ha innescato la connessione.
-        if tx.write_all(&first).await.is_err() { continue; }
+        if tx.write_all(&first).await.is_err() { pending = Some(first); continue; }
 
         // Reader BMW → relay (0x00). Sniffa anche il VIN dalle risposte di ISTA.
         let to_relay = to_relay_tx.clone();

@@ -1460,7 +1460,7 @@ export default function App() {
               textAlign: "center",
             }}>
               <span style={{ fontSize: "11px", color: "#566375" }}>
-                AutoBridge Win v0.2.0 · © 2026 Alessandro Casaccia
+                AutoBridge Win v0.2.1 · © 2026 Alessandro Casaccia
               </span>
             </div>
           </div>
