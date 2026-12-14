@@ -799,7 +799,7 @@ export default function App() {
           <div style={styles.divider} />
 
           {/* Banner permesso Rete Locale */}
-          {netPerm !== "granted" && netPerm !== "checking" && !netBannerDismissed && (
+          {netPerm === "denied" && !netBannerDismissed && (
             <div style={{
               background: "rgba(255,170,0,0.08)",
               border: "1px solid rgba(255,170,0,0.35)",
