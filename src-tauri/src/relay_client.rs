@@ -46,6 +46,67 @@ impl RelayClient {
         RelayClient { relay_url, device_id }
     }
 
+    /// Registrazione con RIPRESA: se `resume` è presente il relay riassegna lo
+    /// stesso codice sessione (token di sicurezza). Ritorna
+    /// (codice, token_ripresa, ripresa_riuscita, tecnico_già_presente, tx, rx).
+    #[allow(clippy::type_complexity)]
+    pub async fn register_resumable(
+        relay_url: &str,
+        device_id: &str,
+        vin: &str,
+        resume: Option<(String, String)>,
+    ) -> Result<
+        (
+            String, String, bool, bool,
+            SplitSink<WebSocketStream<MaybeTlsStream<TcpStream>>, Message>,
+            SplitStream<WebSocketStream<MaybeTlsStream<TcpStream>>>,
+        ),
+        String,
+    > {
+        use tokio::time::{timeout, Duration};
+        let (ws_stream, _) = timeout(Duration::from_secs(10), connect_async(relay_url))
+            .await
+            .map_err(|_| "timeout connessione al relay (10s)".to_string())?
+            .map_err(|e| format!("relay non raggiungibile: {e}"))?;
+        let (mut write, mut read) = ws_stream.split();
+
+        let mut reg = serde_json::json!({
+            "type": "register", "platform": "mac",
+            "device_id": device_id, "app_version": env!("CARGO_PKG_VERSION"),
+            "vin": vin, "enet_status": "connected",
+        });
+        if let Some((sid, tok)) = &resume {
+            reg["resume_session_id"] = serde_json::Value::String(sid.clone());
+            reg["resume_token"]      = serde_json::Value::String(tok.clone());
+        }
+        write.send(Message::Text(reg.to_string().into())).await
+            .map_err(|e| format!("invio registrazione fallito: {e}"))?;
+
+        let wait = async {
+            while let Some(msg) = read.next().await {
+                match msg.map_err(|e| format!("errore lettura relay: {e}"))? {
+                    Message::Text(text) => {
+                        let v: serde_json::Value = match serde_json::from_str(&text) { Ok(v) => v, Err(_) => continue };
+                        if v.get("type").and_then(|t| t.as_str()) == Some("session_created") {
+                            let sid = v.get("session_id").and_then(|x| x.as_str())
+                                .ok_or("session_created senza codice")?.to_string();
+                            let tok = v.get("resume_token").and_then(|x| x.as_str()).unwrap_or("").to_string();
+                            let resumed = v.get("resumed").and_then(|x| x.as_bool()).unwrap_or(false);
+                            let peer = v.get("status").and_then(|x| x.as_str()) == Some("connected");
+                            return Ok((sid, tok, resumed, peer));
+                        }
+                    }
+                    Message::Close(_) => return Err("relay chiuso prima della registrazione".to_string()),
+                    _ => {}
+                }
+            }
+            Err("relay chiuso prima della registrazione".to_string())
+        };
+        let (sid, tok, resumed, peer) = timeout(Duration::from_secs(10), wait).await
+            .map_err(|_| "timeout registrazione sul relay (10s)".to_string())??;
+        Ok((sid, tok, resumed, peer, write, read))
+    }
+
     pub async fn connect_and_register(
         relay_url: &str,
         platform: &str,

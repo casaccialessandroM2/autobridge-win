@@ -10,7 +10,7 @@
 //!     canale 0x01 = datagramma UDP discovery (porta BMW, es. 6811)
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use futures_util::{StreamExt, SinkExt};
@@ -23,6 +23,7 @@ use tauri::{AppHandle, Emitter};
 
 use crate::config::AppConfig;
 use crate::relay_client::{RelayClient, RelayMessage};
+use tokio::task::JoinHandle;
 use crate::state::{AppState, BridgeCommand, LogEntry};
 
 const CH_TCP: u8 = 0x00;
@@ -42,12 +43,42 @@ enum Inbound {
     RelayDown,
 }
 
+/// Come è terminata una sessione del ponte.
+pub enum RunEnd {
+    /// Disconnessione richiesta dall'utente.
+    User,
+    /// Relay/internet perso: il supervisore riconnette con lo STESSO codice.
+    RelayLost { session_id: String, token: String },
+}
+
+/// Se dal relay non arriva nulla per così tanto, la connessione è morta
+/// (il relay risponde a ogni heartbeat ogni 2s).
+const RELAY_SILENCE_MS: u64 = 15_000;
+
+fn now_ms() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64).unwrap_or(0)
+}
+
+/// Abortisce tutti i task del ponte all'uscita (niente task/socket orfani
+/// che si accumulano a ogni riconnessione).
+struct AbortGuard(tokio::task::AbortHandle);
+impl Drop for AbortGuard {
+    fn drop(&mut self) { self.0.abort(); }
+}
+
+struct TaskGuard(Vec<JoinHandle<()>>);
+impl Drop for TaskGuard {
+    fn drop(&mut self) { for h in &self.0 { h.abort(); } }
+}
+
 pub async fn run(
-    app:        AppHandle,
-    state:      Arc<AppState>,
-    config:     AppConfig,
-    mut cmd_rx: mpsc::Receiver<BridgeCommand>,
-) -> Result<(), String> {
+    app:     AppHandle,
+    state:   Arc<AppState>,
+    config:  AppConfig,
+    cmd_rx:  &mut mpsc::Receiver<BridgeCommand>,
+    resume:  Option<(String, String)>,
+) -> Result<RunEnd, String> {
 
     let relay_url = config.relay_url.trim().to_string();
     let bmw_ip    = config.remote_ip.trim().to_string();
@@ -63,15 +94,27 @@ pub async fn run(
     state.set_status(&app, "ConnectingRelay").await;
 
     let client = RelayClient::new(relay_url.clone());
-    let (session_id, mut ws_tx, mut ws_rx) = RelayClient::connect_and_register(
-        &relay_url, "mac", &client.device_id, &vin, "connected",
-    ).await?;
+    let wanted = resume.as_ref().map(|(s, _)| s.clone());
+    let (session_id, token, resumed, peer_present, mut ws_tx, mut ws_rx) =
+        RelayClient::register_resumable(&relay_url, &client.device_id, &vin, resume).await?;
 
     *state.session_id.lock().await = Some(session_id.clone());
     let _ = app.emit("session_code", &session_id);
-    state.log(&app, LogEntry::user(format!("Codice sessione: {session_id}"))).await;
-    state.log(&app, LogEntry::user("Comunica il codice al tecnico su Windows".to_string())).await;
-    state.set_status(&app, "WaitingPeer").await;
+    if resumed {
+        state.log(&app, LogEntry::user(format!("Connessione ripristinata — stesso codice {session_id}"))).await;
+    } else {
+        if wanted.is_some() {
+            state.log(&app, LogEntry::warn(format!(
+                "Sessione precedente non recuperabile — NUOVO codice {session_id}: comunicalo al tecnico"
+            ))).await;
+        }
+        state.log(&app, LogEntry::user(format!("Codice sessione: {session_id}"))).await;
+        state.log(&app, LogEntry::user("Comunica il codice al tecnico su Windows".to_string())).await;
+    }
+    state.set_status(&app, if peer_present { "Connected" } else { "WaitingPeer" }).await;
+
+    let mut tasks: Vec<JoinHandle<()>> = Vec::new();
+    let last_rx = Arc::new(AtomicU64::new(now_ms()));
 
     // ── Canali interni ─────────────────────────────────────────────────────
     let (inbound_tx, mut inbound_rx) = mpsc::channel::<Inbound>(256);
@@ -85,9 +128,11 @@ pub async fn run(
     // ── Task: lettore WebSocket relay → Inbound ────────────────────────────
     {
         let sd = shutdown.clone();
-        tokio::spawn(async move {
+        let last_rx = last_rx.clone();
+        tasks.push(tokio::spawn(async move {
             while let Some(msg) = ws_rx.next().await {
                 if sd.load(Ordering::Relaxed) { break; }
+                last_rx.store(now_ms(), Ordering::Relaxed);
                 let text = match msg {
                     // HOT PATH: frame binario = dato (canale + payload), instradato diretto.
                     Ok(Message::Binary(buf)) => {
@@ -131,7 +176,9 @@ pub async fn run(
                     _ => {}
                 }
             }
-        });
+            // Stream terminato senza Close esplicito: anche questo è relay perso.
+            let _ = inbound_tx.send(Inbound::RelayDown).await;
+        }));
     }
 
     // ── Task: scrittore WebSocket relay + heartbeat + push VIN ─────────────
@@ -139,7 +186,7 @@ pub async fn run(
         let sd    = shutdown.clone();
         let sid   = session_id.clone();
         let state_w = state.clone();
-        tokio::spawn(async move {
+        tasks.push(tokio::spawn(async move {
             let mut hb = interval(Duration::from_secs(2));
             let mut last_vin: Option<String> = None;
             loop {
@@ -173,7 +220,7 @@ pub async fn run(
                     }
                 }
             }
-        });
+        }));
     }
 
     // IP del gateway diagnostico BMW, appreso dalla discovery UDP. Condiviso con
@@ -190,14 +237,20 @@ pub async fn run(
         let to_relay = to_relay_tx.clone();
         let gw       = gateway.clone();
         let fallback = bmw_ip.clone();
-        tokio::spawn(async move {
+        tasks.push(tokio::spawn(async move {
             bmw_tcp_loop(gw, fallback, tcp_port, &mut to_bmw_tcp_rx, to_relay, sd, app_t, state_t).await;
-        });
+        }));
     }
 
     // ── Socket UDP per discovery verso la BMW ──────────────────────────────
     let udp_bind = if local_ip.is_empty() { "0.0.0.0:0".to_string() } else { format!("{local_ip}:0") };
-    let udp_sock = match UdpSocket::bind(&udp_bind).await {
+    // IP locale salvato non più valido (scheda riconfigurata) → ripiego su 0.0.0.0.
+    let bound = match UdpSocket::bind(&udp_bind).await {
+        Ok(s) => Ok(s),
+        Err(_) if udp_bind != "0.0.0.0:0" => UdpSocket::bind("0.0.0.0:0").await,
+        Err(e) => Err(e),
+    };
+    let udp_sock = match bound {
         Ok(s) => { let _ = s.set_broadcast(true); Some(Arc::new(s)) }
         Err(e) => {
             state.log(&app, LogEntry::warn(format!("UDP bind {udp_bind} fallito: {e}"))).await;
@@ -223,7 +276,7 @@ pub async fn run(
         let app_u    = app.clone();
         let state_u  = state.clone();
         let myip     = local_ip.clone();
-        tokio::spawn(async move {
+        tasks.push(tokio::spawn(async move {
             let mut buf = vec![0u8; 65536];
             loop {
                 if sd.load(Ordering::Relaxed) { break; }
@@ -243,19 +296,32 @@ pub async fn run(
                         if to_relay.send(framed).await.is_err() { break; }
                     }
                     Ok(_) => {}
-                    Err(_) => break,
+                    // Su Windows recv_from dà errori TRANSITORI (es. WSAECONNRESET
+                    // dopo un ICMP "port unreachable"): uscire qui ucciderebbe la
+                    // discovery per tutta la sessione. Si ignora e si continua.
+                    Err(_) => { tokio::time::sleep(Duration::from_millis(20)).await; }
                 }
             }
-        });
+        }));
     }
 
     state.log(&app, LogEntry::info(format!(
         "Ponte trasparente pronto — discovery UDP broadcast {udp_target}, gateway TCP in attesa di ISTA"
     ))).await;
 
-    // ── Loop principale: instrada Inbound + comandi UI ─────────────────────
+    // ── Loop principale: instrada Inbound + comandi UI + watchdog ──────────
+    let guard = TaskGuard(tasks);
+    let mut tick = interval(Duration::from_millis(1000));
     let result = loop {
         tokio::select! {
+            _ = tick.tick() => {
+                // Watchdog: relay muto = connessione morta anche senza errore TCP
+                // (es. Wi-Fi del cliente che cambia rete). Riconnetti.
+                if now_ms().saturating_sub(last_rx.load(Ordering::Relaxed)) > RELAY_SILENCE_MS {
+                    state.log(&app, LogEntry::warn("Relay non risponde da 15s".to_string())).await;
+                    break Ok(RunEnd::RelayLost { session_id: session_id.clone(), token: token.clone() });
+                }
+            }
             ev = inbound_rx.recv() => {
                 match ev {
                     Some(Inbound::PeerConnected) => {
@@ -279,8 +345,8 @@ pub async fn run(
                         state.set_status(&app, "WaitingPeer").await;
                     }
                     Some(Inbound::RelayDown) | None => {
-                        state.log(&app, LogEntry::warn("Connessione al relay chiusa".to_string())).await;
-                        break Ok(());
+                        state.log(&app, LogEntry::warn("Connessione al relay persa".to_string())).await;
+                        break Ok(RunEnd::RelayLost { session_id: session_id.clone(), token: token.clone() });
                     }
                 }
             }
@@ -288,7 +354,7 @@ pub async fn run(
                 match cmd {
                     Some(BridgeCommand::Disconnect) | None => {
                         state.log(&app, LogEntry::info("Disconnessione richiesta".to_string())).await;
-                        break Ok(());
+                        break Ok(RunEnd::User);
                     }
                     Some(BridgeCommand::SendDiagnostic(data)) => {
                         let _ = to_bmw_tcp_tx.send(data).await;
@@ -299,10 +365,9 @@ pub async fn run(
     };
 
     shutdown.store(true, Ordering::Relaxed);
-    *state.session_id.lock().await = None;
-    let _ = app.emit("session_code", "");
-    state.set_status(&app, "Disconnected").await;
-    state.log(&app, LogEntry::info("Disconnesso dal relay".to_string())).await;
+    drop(guard); // abort di tutti i task del ponte
+    // Pulizia di sessione/codice/stato la fa il supervisore in lib.rs: in caso
+    // di RelayLost il codice deve RESTARE visibile mentre si riconnette.
     result
 }
 
@@ -381,6 +446,9 @@ async fn bmw_tcp_loop(
                 }
             }
         });
+        // Se questa connessione termina (o il ponte viene abortito) il lettore
+        // muore con lei: nessuna connessione fantasma verso il gateway BMW.
+        let _reader_guard = AbortGuard(reader.abort_handle());
 
         // Writer relay → BMW finché la connessione regge
         loop {

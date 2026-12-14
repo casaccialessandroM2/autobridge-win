@@ -1,6 +1,6 @@
 [package]
 name = "autobridge-win"
-version = "0.1.0"
+version = "0.2.0"
 description = "AutoBridge Win — ENET/DoIP Bridge for Windows (client lato auto)"
 authors = ["Alessandro Casaccia"]
 license = "MIT"

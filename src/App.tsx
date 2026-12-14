@@ -17,6 +17,7 @@ type ConnStatus =
   | "ReadingVin"
   | "ConnectingRelay"
   | "WaitingPeer"
+  | "Reconnecting"
   | "Connected";
 
 interface LogEntry {
@@ -72,6 +73,8 @@ function connStatusColor(s: ConnStatus): string {
 function connStatusLabel(s: ConnStatus): string {
   if (s === "Disconnected") return "Non connesso";
   if (s === "Connected") return "Tecnico connesso";
+  if (s === "WaitingPeer") return "In attesa del tecnico";
+  if (s === "Reconnecting") return "Riconnessione...";
   return "Connessione in corso...";
 }
 function qualityLabel(q: QualityStats["quality"]): string {
@@ -553,6 +556,10 @@ export default function App() {
   });
 
   const isConnected = connStatus === "Connected";
+  // Sessione aperta (anche in attesa del tecnico o in riconnessione): il
+  // pulsante deve permettere di DISCONNETTERE, non restare bloccato.
+  const sessionActive = isConnected || !!sessionCode ||
+    connStatus === "WaitingPeer" || connStatus === "Reconnecting";
   const isReadingVin = connStatus === "ReadingVin";
 
   useEffect(() => {
@@ -574,7 +581,8 @@ export default function App() {
 
     listen<ConnStatus>("connection_status", (e) => {
       setConnStatus(e.payload);
-      if (e.payload === "Connected" || e.payload === "Disconnected") {
+      if (e.payload === "Connected" || e.payload === "Disconnected" ||
+          e.payload === "WaitingPeer" || e.payload === "Reconnecting") {
         setIsConnecting(false);
       }
     }).then((u) => unlisten.push(u));
@@ -637,12 +645,19 @@ export default function App() {
   }, [logs]);
 
   async function handleConnect() {
-    if (isConnected) {
-      await invoke("disconnect");
+    if (sessionActive) {
+      try { await invoke("disconnect"); } catch { /* già disconnesso */ }
       setIsConnecting(false);
     } else {
       setIsConnecting(true);
-      await invoke("connect");
+      try {
+        await invoke("connect");
+      } catch (e) {
+        setIsConnecting(false);
+        setLogs((prev) => [...prev.slice(-99), {
+          timestamp: new Date().toISOString(), level: "ERROR", message: String(e),
+        } as LogEntry]);
+      }
     }
   }
 
@@ -725,16 +740,17 @@ export default function App() {
     }
   }
 
-  const connectBtnBg = isConnected
+  const busy = isConnecting && !sessionActive;
+  const connectBtnBg = sessionActive
     ? "#C0272D"
-    : isConnecting
+    : busy
     ? "linear-gradient(135deg, #0f1a2e, #1a1030)"
     : "linear-gradient(135deg, #5BB8E4 0%, #1B3F94 50%, #DC0A1E 100%)";
-  const connectBtnColor = isConnecting ? "#566375" : "#fff";
-  const connectBtnText = isConnected ? "DISCONNETTI" : isConnecting ? "CONNESSIONE..." : "CONNETTI";
-  const connectBtnShadow = isConnected
+  const connectBtnColor = busy ? "#566375" : "#fff";
+  const connectBtnText = sessionActive ? "DISCONNETTI" : busy ? "CONNESSIONE..." : "CONNETTI";
+  const connectBtnShadow = sessionActive
     ? "0 8px 24px #DC0A1E33"
-    : isConnecting
+    : busy
     ? "none"
     : "0 8px 32px #5BB8E440, 0 2px 8px #1B3F9430";
 
@@ -950,12 +966,12 @@ export default function App() {
               background: connectBtnBg,
               color: connectBtnColor,
               boxShadow: connectBtnShadow,
-              border: isConnecting ? "1px solid #1e2535" : "none",
-              animation: isConnecting && !isConnected ? "pulse 1.6s ease-in-out infinite" : "none",
+              border: busy ? "1px solid #1e2535" : "none",
+              animation: busy ? "pulse 1.6s ease-in-out infinite" : "none",
             }}
             onClick={handleConnect}
           >
-            {isConnecting && !isConnected ? <Spinner /> : null}
+            {busy ? <Spinner /> : null}
             {connectBtnText}
           </button>
 
@@ -1444,7 +1460,7 @@ export default function App() {
               textAlign: "center",
             }}>
               <span style={{ fontSize: "11px", color: "#566375" }}>
-                AutoBridge Win v0.1.0 · © 2026 Alessandro Casaccia
+                AutoBridge Win v0.2.0 · © 2026 Alessandro Casaccia
               </span>
             </div>
           </div>

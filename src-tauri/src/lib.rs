@@ -18,6 +18,9 @@ pub mod vin_reader;
 pub mod quality_monitor;
 pub mod relay_client;
 pub mod connection_manager;
+pub mod gateway_probe;
+
+use gateway_probe::{arp_pool_candidates, sys_cmd};
 
 use std::sync::Arc;
 use tauri::AppHandle;
@@ -85,7 +88,8 @@ async fn connect(
 ) -> Result<(), String> {
     // Guard against double-connect
     let current = state.status.lock().await.clone();
-    if current == "Connected" || current == "Connecting" || current == "ScanningEnet" {
+    if matches!(current.as_str(),
+        "Connected" | "Connecting" | "ScanningEnet" | "ConnectingRelay" | "WaitingPeer" | "Reconnecting") {
         return Err(format!("Already {current}"));
     }
 
@@ -94,13 +98,13 @@ async fn connect(
     if dhcp_already_active() {
         state.log(&app, LogEntry::user("Server DHCP ENET già attivo".to_string())).await;
     } else {
-        match start_dhcp_daemon(&app) {
+        match start_dhcp_daemon(&app).await {
             Ok(()) => {
                 state.log(&app, LogEntry::user("Server DHCP ENET avviato".to_string())).await;
                 tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
             }
             Err(e) => {
-                state.log(&app, LogEntry::warn(format!("DHCP non avviato: {e} — uso rilevamento alternativo"))).await;
+                state.log(&app, LogEntry::warn(format!("ENET: {e}"))).await;
             }
         }
     }
@@ -113,7 +117,7 @@ async fn connect(
             cfg.remote_ip   = gw.clone();
             cfg.remote_port = 6801;
         }
-        let iface = read_dhcp_state().map(|(i, _, _)| i).unwrap_or_else(|| "en8".to_string());
+        let iface = read_dhcp_state().map(|(i, _, _)| i).unwrap_or_default();
         state.set_enet_status(&app, state::EnetStatus {
             state: "CarDetected".to_string(),
             interface_name: iface, ip: "10.42.0.1".to_string(), gateway_ip: gw.clone(),
@@ -132,7 +136,8 @@ async fn connect(
         let ip_empty = state.config.lock().await.remote_ip.trim().is_empty();
         if ip_empty {
             use enet_scanner::{scan_for_bmw, probe_bmw_gateway};
-            if let Some((iface, server, gw)) = read_dhcp_state() {
+            let dhcp_gw = read_dhcp_state().filter(|(_, _, gw)| !gw.trim().is_empty());
+            if let Some((iface, server, gw)) = dhcp_gw {
                 {
                     let mut cfg = state.config.lock().await;
                     cfg.remote_ip   = gw.clone();
@@ -186,20 +191,47 @@ async fn connect(
             "Initiating connection to {}:{}", config.remote_ip, config.remote_port
         ))).await;
 
-        match relay_bridge::run(
-            app_clone.clone(),
-            state_clone.clone(),
-            config,
-            cmd_rx,
-        ).await {
-            Ok(()) => {}
-            Err(e) => {
-                state_clone
-                    .log(&app_clone, LogEntry::error(format!("Bridge error: {e}")))
-                    .await;
-                state_clone.set_status(&app_clone, "Disconnected").await;
+        // Supervisore: la sessione resta viva finché l'utente non preme
+        // Disconnetti. Se internet/relay cade, riconnette da solo riprendendo
+        // lo STESSO codice (il tecnico non deve fare nulla).
+        use relay_bridge::RunEnd;
+        let mut cmd_rx = cmd_rx;
+        let mut resume: Option<(String, String)> = None;
+        let mut fails: u32 = 0;
+        loop {
+            match relay_bridge::run(
+                app_clone.clone(), state_clone.clone(), config.clone(), &mut cmd_rx, resume.clone(),
+            ).await {
+                Ok(RunEnd::User) => break,
+                Ok(RunEnd::RelayLost { session_id, token }) => {
+                    resume = Some((session_id, token));
+                    fails = 0;
+                    state_clone.log(&app_clone, LogEntry::warn(
+                        "Connessione persa — riconnessione automatica in corso (stesso codice)…".to_string()
+                    )).await;
+                }
+                Err(e) => {
+                    fails += 1;
+                    state_clone.log(&app_clone, LogEntry::warn(format!(
+                        "Relay non raggiungibile ({e}) — controlla la connessione internet, riprovo…"
+                    ))).await;
+                }
+            }
+            state_clone.set_status(&app_clone, "Reconnecting").await;
+            let wait = std::time::Duration::from_secs((2 * fails.max(1) as u64).min(10));
+            tokio::select! {
+                _ = tokio::time::sleep(wait) => {}
+                cmd = cmd_rx.recv() => {
+                    if matches!(cmd, Some(BridgeCommand::Disconnect) | None) {
+                        state_clone.log(&app_clone, LogEntry::info("Disconnessione richiesta".to_string())).await;
+                        break;
+                    }
+                }
             }
         }
+        *state_clone.session_id.lock().await = None;
+        { use tauri::Emitter; let _ = app_clone.emit("session_code", ""); }
+        state_clone.set_status(&app_clone, "Disconnected").await;
         // Clear sender — future disconnect() calls will get "Not connected"
         *state_clone.cmd_tx.lock().await = None;
     });
@@ -267,31 +299,109 @@ fn dhcp_stop_file() -> String {
     std::env::temp_dir().join("autobridge_stop").to_string_lossy().into_owned()
 }
 
-/// Il server DHCP è già attivo? (l'interfaccia ENET ha già l'IP 10.42.0.1)
-fn dhcp_already_active() -> bool {
-    if let Ok(ifaces) = if_addrs::get_if_addrs() {
-        return ifaces.iter().any(|i| i.ip().to_string() == "10.42.0.1");
-    }
-    false
+/// Ultime righe del log del daemon (per messaggi d'errore comprensibili).
+fn dhcp_log_tail() -> String {
+    std::fs::read_to_string(format!("{}.log", dhcp_state_file()))
+        .map(|t| t.lines().rev().take(3).collect::<Vec<_>>().into_iter().rev()
+             .collect::<Vec<_>>().join(" | "))
+        .unwrap_or_default()
 }
 
-/// Trova l'interfaccia ENET: la BMW fa APIPA (169.254.x.x) prima del nostro DHCP,
-/// quindi l'interfaccia con quell'indirizzo è quella collegata all'auto.
-fn detect_enet_iface() -> Option<String> {
-    let ifaces = if_addrs::get_if_addrs().ok()?;
-    // 1) preferito: interfaccia con IPv4 link-local 169.254.x.x
-    for i in &ifaces {
-        if i.is_loopback() { continue; }
-        if let std::net::IpAddr::V4(v4) = i.ip() {
-            let o = v4.octets();
-            if o[0] == 169 && o[1] == 254 { return Some(i.name.clone()); }
-        }
+/// Esegue uno script PowerShell senza finestra e ritorna lo stdout (UTF-8).
+/// Get-NetAdapter & co. danno valori NON tradotti (Up/Down, 802.3) → il
+/// rilevamento funziona su Windows in qualsiasi lingua.
+#[cfg(windows)]
+fn powershell(script: &str) -> Option<String> {
+    let full = format!("[Console]::OutputEncoding=[Text.Encoding]::UTF8; $ProgressPreference='SilentlyContinue'; {script}");
+    let out = sys_cmd("powershell")
+        .args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", &full])
+        .output().ok()?;
+    Some(String::from_utf8_lossy(&out.stdout).to_string())
+}
+
+/// Il processo daemon DHCP è in esecuzione?
+#[cfg(windows)]
+fn daemon_running() -> bool {
+    sys_cmd("tasklist").args(["/FI", "IMAGENAME eq enet_dhcpd.exe", "/NH"]).output()
+        .map(|o| String::from_utf8_lossy(&o.stdout).to_lowercase().contains("enet_dhcpd.exe"))
+        .unwrap_or(false)
+}
+#[cfg(unix)]
+fn daemon_running() -> bool {
+    sys_cmd("pgrep").args(["-x", "enet_dhcpd"]).output()
+        .map(|o| o.status.success()).unwrap_or(false)
+}
+
+/// Il server DHCP è già attivo? Serve che il daemon GIRI davvero e che la
+/// scheda abbia 10.42.0.1: dopo un riavvio del PC l'IP statico resta ma il
+/// daemon no → le centraline non rinnoverebbero l'indirizzo.
+fn dhcp_already_active() -> bool {
+    let ip_present = if_addrs::get_if_addrs()
+        .map(|v| v.iter().any(|i| i.ip().to_string() == "10.42.0.1"))
+        .unwrap_or(false);
+    ip_present && daemon_running()
+}
+
+/// Trova la scheda ENET su QUALSIASI PC Windows e ne ritorna l'INDICE (ifIndex).
+/// L'indice evita i problemi dei nomi (GUID restituiti da if_addrs, nomi
+/// localizzati "Ethernet 2"/"Connessione alla rete locale", spazi, accenti).
+///
+/// Criteri: scheda cablata (802.3) con cavo collegato, non virtuale
+/// (Hyper-V/VMware/VirtualBox/VPN/Bluetooth), SENZA gateway predefinito (cioè
+/// non è quella usata per internet). Priorità: già 10.42.0.1 → 169.254.x.x
+/// (APIPA, auto collegata senza DHCP) → senza IP → unica rimasta.
+#[cfg(windows)]
+fn detect_enet_iface() -> Result<String, String> {
+    let script = r#"
+$virt = 'Hyper-V|VMware|VirtualBox|TAP-|Wintun|WireGuard|Bluetooth|Npcap|Loopback|Virtual|ZeroTier|Tailscale|OpenVPN|Fortinet|Cisco AnyConnect|Kernel Debug'
+Get-NetAdapter -ErrorAction SilentlyContinue | Where-Object { $_.MediaType -eq '802.3' -and $_.InterfaceDescription -notmatch $virt } | ForEach-Object {
+  $i = $_.ifIndex
+  $ips = (Get-NetIPAddress -InterfaceIndex $i -AddressFamily IPv4 -ErrorAction SilentlyContinue | ForEach-Object { $_.IPAddress }) -join ','
+  $gw = [bool](Get-NetRoute -InterfaceIndex $i -DestinationPrefix '0.0.0.0/0' -ErrorAction SilentlyContinue)
+  "$i|$($_.Status)|$gw|$ips|$($_.Name) - $($_.InterfaceDescription)"
+}"#;
+    let out = powershell(script)
+        .ok_or("Impossibile interrogare le schede di rete (PowerShell non disponibile)")?;
+    // (idx, up, ha_gateway, ips, descrizione)
+    let rows: Vec<(String, bool, bool, String, String)> = out.lines().filter_map(|l| {
+        let p: Vec<&str> = l.trim().splitn(5, '|').collect();
+        if p.len() < 5 || p[0].parse::<u32>().is_err() { return None; }
+        Some((p[0].to_string(), p[1].eq_ignore_ascii_case("Up"),
+              p[2].eq_ignore_ascii_case("True"), p[3].to_string(), p[4].to_string()))
+    }).collect();
+
+    let up: Vec<&(String, bool, bool, String, String)> =
+        rows.iter().filter(|r| r.1 && (!r.2 || r.3.contains("10.42.0.1"))).collect();
+    if let Some(r) = up.iter().find(|r| r.3.split(',').any(|ip| ip == "10.42.0.1")) { return Ok(r.0.clone()); }
+    if let Some(r) = up.iter().find(|r| r.3.split(',').any(|ip| ip.starts_with("169.254."))) { return Ok(r.0.clone()); }
+    if let Some(r) = up.iter().find(|r| r.3.trim().is_empty()) { return Ok(r.0.clone()); }
+    if up.len() == 1 { return Ok(up[0].0.clone()); }
+
+    if rows.is_empty() {
+        return Err("Nessuna porta di rete via cavo trovata: collega un adattatore USB-Ethernet \
+                    (o la porta LAN del PC) al cavo ENET dell'auto.".to_string());
     }
-    // 2) fallback: già configurata da noi (10.42.0.1)
-    for i in &ifaces {
-        if i.ip().to_string() == "10.42.0.1" { return Some(i.name.clone()); }
+    if rows.iter().any(|r| r.1 && r.2) && up.is_empty() {
+        return Err("L'unica porta di rete collegata è quella usata per internet: collega il cavo \
+                    ENET a un'altra porta/adattatore USB-Ethernet e usa il Wi-Fi per internet.".to_string());
     }
-    None
+    if up.len() > 1 {
+        return Err(format!("Più schede cablate collegate, non so quale è l'auto: scollega quelle \
+                            non usate. Trovate: {}", up.iter().map(|r| r.4.as_str()).collect::<Vec<_>>().join("; ")));
+    }
+    Err("Cavo ENET non rilevato: collega il cavo all'auto e al PC, accendi il quadro \
+         (motore spento va bene) e attendi 10 secondi.".to_string())
+}
+#[cfg(unix)]
+fn detect_enet_iface() -> Result<String, String> {
+    // Build di sviluppo su macOS: prima scheda enN attiva diversa da en0.
+    for i in 1..=11 {
+        let name = format!("en{i}");
+        let s = sys_cmd("ifconfig").arg(&name).output()
+            .map(|o| String::from_utf8_lossy(&o.stdout).to_string()).unwrap_or_default();
+        if s.contains("status: active") { return Ok(name); }
+    }
+    Err("Nessuna interfaccia ENET attiva".to_string())
 }
 
 /// Percorso del daemon enet_dhcpd(.exe): in bundle nelle Resources, in dev nel target.
@@ -314,29 +424,49 @@ fn dhcp_daemon_path(app: &AppHandle) -> Option<String> {
     None
 }
 
-/// Avvia il daemon DHCP come Amministratore. Esce subito; il daemon resta in
-/// background e configura l'interfaccia ENET.
-fn start_dhcp_daemon(app: &AppHandle) -> Result<(), String> {
-    let iface  = detect_enet_iface().ok_or("Nessuna interfaccia ENET rilevata (collega il cavo all'auto)")?;
-    let daemon = dhcp_daemon_path(app).ok_or("Daemon enet_dhcpd non trovato")?;
+/// Avvia il daemon DHCP come Amministratore (un prompt UAC) e ATTENDE che sia
+/// davvero partito: il daemon scrive il file di stato appena è in ascolto.
+async fn start_dhcp_daemon(app: &AppHandle) -> Result<(), String> {
+    let iface  = detect_enet_iface()?;
+    let daemon = dhcp_daemon_path(app).ok_or("Componente enet_dhcpd mancante: reinstalla AutoBridge")?;
     let state  = dhcp_state_file();
     let stop   = dhcp_stop_file();
+    let _ = std::fs::remove_file(&state);
+    // Un daemon rimasto appeso (es. scheda cambiata) va fermato prima.
+    if daemon_running() {
+        let _ = std::fs::write(&stop, b"stop");
+        tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+    }
     let _ = std::fs::remove_file(&stop);
-    start_dhcp_daemon_platform(&daemon, &iface, &state, &stop)
+    start_dhcp_daemon_platform(&daemon, &iface, &state, &stop)?;
+    for _ in 0..60 {
+        if std::path::Path::new(&state).exists() { return Ok(()); }
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    }
+    let tail = dhcp_log_tail();
+    Err(if tail.is_empty() {
+        "Il servizio ENET non è partito (bloccato dall'antivirus?). Riprova o reinstalla AutoBridge.".to_string()
+    } else {
+        format!("Il servizio ENET non è partito. Dettagli: {tail}")
+    })
 }
 
 #[cfg(windows)]
 fn start_dhcp_daemon_platform(daemon: &str, iface: &str, state: &str, stop: &str) -> Result<(), String> {
-    // UAC: Start-Process -Verb RunAs (un prompt admin). Args come array PowerShell.
-    let arglist = format!("'{}','{}','{}'",
-        iface.replace('\'', "''"), state.replace('\'', "''"), stop.replace('\'', "''"));
+    // UAC: Start-Process -Verb RunAs. Argomenti in UNA stringa con virgolette
+    // doppie: i percorsi con spazi (es. C:\Users\Mario Rossi\...) restano interi.
+    let q = |s: &str| s.replace('\'', "''");
+    let args = format!("\"{}\" \"{}\" \"{}\"", q(iface), q(state), q(stop));
     let ps = format!(
-        "Start-Process -FilePath '{}' -ArgumentList {} -Verb RunAs -WindowStyle Hidden",
-        daemon.replace('\'', "''"), arglist);
-    let status = std::process::Command::new("powershell")
-        .args(["-NoProfile", "-Command", &ps])
+        "try {{ Start-Process -FilePath '{}' -ArgumentList '{}' -Verb RunAs -WindowStyle Hidden -ErrorAction Stop; exit 0 }} catch {{ exit 1 }}",
+        q(daemon), args);
+    let status = sys_cmd("powershell")
+        .args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", &ps])
         .status().map_err(|e| format!("powershell: {e}"))?;
-    if !status.success() { return Err("Avvio DHCP annullato/negato (UAC)".to_string()); }
+    if !status.success() {
+        return Err("Permesso amministratore negato: senza, l'auto non riceve l'indirizzo. \
+                    Premi di nuovo Connetti e rispondi SÌ alla richiesta di Windows.".to_string());
+    }
     Ok(())
 }
 
@@ -355,149 +485,81 @@ fn stop_dhcp_daemon() {
     let _ = std::fs::write(dhcp_stop_file(), b"stop");
 }
 
-/// Il link dell'interfaccia ENET è attivo? (auto/cavo collegati)
+/// Il link della scheda ENET è attivo? (auto/cavo collegati). Stato NON tradotto.
 #[cfg(windows)]
 fn enet_link_active() -> bool {
-    let iface = read_dhcp_state().map(|(i, _, _)| i).unwrap_or_default();
-    if iface.is_empty() { return false; }
-    let out = match std::process::Command::new("netsh")
-        .args(["interface", "show", "interface"]).output() { Ok(o) => o, Err(_) => return false };
-    let text = String::from_utf8_lossy(&out.stdout);
-    for line in text.lines() {
-        if line.contains(&iface) && line.to_lowercase().contains("connected")
-            && !line.to_lowercase().contains("disconnected") {
-            return true;
-        }
+    let idx = read_dhcp_state().map(|(i, _, _)| i).unwrap_or_default();
+    if idx.parse::<u32>().is_err() {
+        return detect_enet_iface().is_ok();
     }
-    false
+    powershell(&format!("(Get-NetAdapter -InterfaceIndex {idx} -ErrorAction SilentlyContinue).Status"))
+        .map(|s| s.trim().eq_ignore_ascii_case("Up"))
+        .unwrap_or(false)
 }
 #[cfg(unix)]
 fn enet_link_active() -> bool {
     let iface = read_dhcp_state().map(|(i, _, _)| i).unwrap_or_else(|| "en8".to_string());
-    std::process::Command::new("ifconfig").arg(&iface).output()
+    sys_cmd("ifconfig").arg(&iface).output()
         .map(|o| String::from_utf8_lossy(&o.stdout).contains("status: active"))
         .unwrap_or(false)
 }
 
-/// Comando UI: l'auto è ancora collegata? Il frontend lo interroga durante la
-/// sessione per rilevare lo scollegamento del cavo ENET.
+/// Comando UI: l'auto è ancora collegata? (interrogato periodicamente: gira su
+/// un thread a parte per non bloccare l'app mentre PowerShell risponde)
 #[tauri::command]
 async fn car_present() -> Result<bool, String> {
-    Ok(enet_link_active())
+    Ok(tokio::task::spawn_blocking(enet_link_active).await.unwrap_or(false))
 }
 
-/// Comando UI "Riconnetti": dopo un ricollegamento del cavo, riverifica il link,
-/// resetta il gateway appreso (verrà riappreso dalla discovery) e aggiorna lo stato.
-/// Non ricrea la sessione relay: il bridge lazy si riaggancia al prossimo traffico.
+/// Comando UI "Riconnetti": dopo un ricollegamento del cavo riverifica il link
+/// e ri-sonda il gateway diagnostico reale (stesso metodo dell'avvio).
 #[tauri::command]
 async fn recheck_car(
     app:   AppHandle,
     state: tauri::State<'_, Arc<AppState>>,
 ) -> Result<bool, String> {
-    if !enet_link_active() {
+    if !tokio::task::spawn_blocking(enet_link_active).await.unwrap_or(false) {
         return Ok(false);
     }
-    // Link tornato: reset del gateway appreso e aggiornamento stato.
     *state.gateway.lock().await = None;
-    if let Some((iface, server, gw)) = read_dhcp_state() {
+    if let Some((gw, vin)) = probe_diagnostic_gateway().await {
         {
             let mut cfg = state.config.lock().await;
             cfg.remote_ip   = gw.clone();
             cfg.remote_port = 6801;
         }
+        let iface = read_dhcp_state().map(|(i, _, _)| i).unwrap_or_default();
         state.set_enet_status(&app, state::EnetStatus {
             state: "CarDetected".to_string(),
-            interface_name: iface, ip: server, gateway_ip: gw.clone(),
+            interface_name: iface, ip: "10.42.0.1".to_string(), gateway_ip: gw.clone(),
         }).await;
+        if let Some(v) = vin {
+            state.set_vin(&app, Some(v.clone())).await;
+            state.log(&app, LogEntry::user(format!("VIN letto: {v}"))).await;
+        }
+        state.log(&app, LogEntry::user(format!("Auto riconnessa — gateway {gw}:6801"))).await;
+    } else {
+        state.log(&app, LogEntry::user("Auto riconnessa".to_string())).await;
     }
-    state.log(&app, LogEntry::user("Auto riconnessa".to_string())).await;
     Ok(true)
 }
 
-/// Legge lo stato scritto dal daemon DHCP (enet_dhcpd): IP server (Mac) e IP
-/// gateway BMW assegnato in modo deterministico. È il metodo preferito di
-/// rilevamento — sostituisce l'euristica link-local quando il DHCP è attivo.
+/// Legge lo stato scritto dal daemon DHCP: (scheda, server_ip, gateway TI).
+/// Il gateway diagnostico reale è individuato da probe_diagnostic_gateway().
 fn read_dhcp_state() -> Option<(String, String, String)> {
-    // ritorna (interfaccia, server_ip, gateway_ip BMW)
     let txt = std::fs::read_to_string(dhcp_state_file()).ok()?;
     let v: serde_json::Value = serde_json::from_str(&txt).ok()?;
-    let iface  = v.get("iface").and_then(|x| x.as_str()).unwrap_or("en8").to_string();
+    let iface  = v.get("iface").and_then(|x| x.as_str()).unwrap_or("").to_string();
     let server = v.get("server_ip").and_then(|x| x.as_str()).unwrap_or("").to_string();
     if server.is_empty() { return None; }
-    // Il gateway diagnostico (nodo Texas Instruments) riceve SEMPRE l'IP fisso
-    // 10.42.0.10 dal daemon DHCP. Lo usiamo direttamente (robusto a file stantii);
-    // l'eventuale gateway reale viene comunque appreso dalla discovery di ISTA.
-    let gw = "10.42.0.10".to_string();
+    let gw = v.get("gateway_ip").and_then(|x| x.as_str()).unwrap_or("").to_string();
     Some((iface, server, gw))
 }
 
-/// Sonda i lease DHCP per individuare il VERO gateway diagnostico: quello che
-/// risponde alle richieste UDS (il nodo TI 04:25:e8 NON risponde, resetta).
-/// Nel contempo legge il VIN (UDS 22 F190 → target 0x10). Ritorna (gateway_ip, vin).
-/// Framing HSFZ ricavato dalla cattura reale di ISTA: [len:4][0x0001][0xF4][tgt][UDS].
+/// Gateway diagnostico + VIN: logica condivisa in `gateway_probe` (identica
+/// nel client Mac).
 async fn probe_diagnostic_gateway() -> Option<(String, Option<String>)> {
-    use tokio::net::TcpStream;
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    use tokio::time::{timeout, Duration};
-
-    let txt = std::fs::read_to_string(dhcp_state_file()).ok()?;
-    let v: serde_json::Value = serde_json::from_str(&txt).ok()?;
-    let leases = v.get("leases")?.as_array()?;
-    // IP dei lease; sonda prima i nodi del pool (più probabile gateway diag),
-    // il nodo TI fisso 10.42.0.10 per ultimo.
-    let mut ips: Vec<String> = leases.iter()
-        .filter_map(|l| l.get("ip").and_then(|x| x.as_str()).map(|s| s.to_string()))
-        .collect();
-    ips.sort_by_key(|ip| if ip == "10.42.0.10" { 1 } else { 0 });
-
-    // Frame VIN: [len=5][00 01][F4][10][22 F1 90]
-    let frame: Vec<u8> = {
-        let body = [0xF4u8, 0x10, 0x22, 0xF1, 0x90];
-        let mut f = (body.len() as u32).to_be_bytes().to_vec();
-        f.extend_from_slice(&[0x00, 0x01]);
-        f.extend_from_slice(&body);
-        f
-    };
-
-    let mut diag_fallback: Option<String> = None;
-    for ip in ips {
-        let addr = format!("{ip}:6801");
-        let mut stream = match timeout(Duration::from_millis(800), TcpStream::connect(&addr)).await {
-            Ok(Ok(s)) => s, _ => continue,
-        };
-        let _ = stream.set_nodelay(true);
-        if stream.write_all(&frame).await.is_err() { continue; }
-
-        let mut acc: Vec<u8> = Vec::new();
-        let mut buf = vec![0u8; 2048];
-        let deadline = tokio::time::Instant::now() + Duration::from_millis(1200);
-        let mut vin: Option<String> = None;
-        loop {
-            let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
-            if rem.is_zero() { break; }
-            match timeout(rem, stream.read(&mut buf)).await {
-                Ok(Ok(n)) if n > 0 => {
-                    acc.extend_from_slice(&buf[..n]);
-                    if let Some(p) = acc.windows(3).position(|w| w == [0x62, 0xF1, 0x90]) {
-                        let s: String = acc[p + 3..].iter().take(17)
-                            .filter(|b| b.is_ascii_alphanumeric())
-                            .map(|&b| b as char).collect();
-                        if s.len() >= 11 { vin = Some(s); break; }
-                    }
-                }
-                _ => break,
-            }
-        }
-        drop(stream);
-        if vin.is_some() {
-            return Some((ip, vin)); // gateway diagnostico confermato + VIN
-        }
-        // nodo che ha risposto con un frame HSFZ (anche solo ACK) = candidato gateway
-        if diag_fallback.is_none() && acc.len() >= 8 {
-            diag_fallback = Some(ip);
-        }
-    }
-    diag_fallback.map(|ip| (ip, None))
+    gateway_probe::probe_diagnostic_gateway(&dhcp_state_file()).await
 }
 
 /// Verifica che il gateway risponda davvero su 6801 (evita falsi positivi da

@@ -1,31 +1,55 @@
-//! enet_dhcpd — server DHCP minimale per la rete ENET BMW (versione Windows).
+//! enet_dhcpd — server DHCP minimale per la rete ENET BMW (Windows + macOS).
 //!
-//! Mette il PC come DHCP server sull'interfaccia ENET: la centralina BMW
-//! richiede un IP e noi gliene assegniamo uno NOTO su una subnet routable
-//! (10.42.0.0/24). Così l'IP del gateway è deterministico.
+//! Mette il PC come DHCP server sulla scheda ENET: le centraline BMW chiedono
+//! un IP e noi gliene diamo uno su una subnet nota (10.42.0.0/24), così il
+//! gateway diagnostico è raggiungibile in modo deterministico.
 //!
-//! Va eseguito come Amministratore (porta 67 + configurazione interfaccia).
-//! Uso:  enet_dhcpd <interfaccia> <file_stato> <file_stop>
+//! Va eseguito come Amministratore/root (porta 67 + configurazione scheda).
+//! Uso:  enet_dhcpd <scheda> <file_stato> <file_stop>
+//!   <scheda> = su Windows l'INDICE numerico (ifIndex) della scheda — evita
+//!              problemi di nomi con spazi/accenti/lingua; su macOS il nome (en8).
 //!
-//! Le operazioni di sistema (config IP, ARP, binding interfaccia) hanno una
-//! implementazione per Windows e una per Unix (macOS) per poter compilare/testare
-//! su entrambe; la versione di produzione è Windows.
+//! Robustezza:
+//! - log su file accanto al file di stato (<stato>.log) per la diagnosi;
+//! - stato scritto SUBITO all'avvio (anche senza lease);
+//! - rispetta l'IP già in uso dalla centralina (riavvio daemon/PC senza
+//!   rinumerare la rete) e ricicla il pool (niente esaurimento dopo molte auto);
+//! - su Windows apre da sé il firewall per DHCP e per la subnet ENET.
 
 use std::collections::HashMap;
 use std::fs;
+use std::io::Write;
 use std::net::{Ipv4Addr, UdpSocket};
+use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
 const SERVER_IP: Ipv4Addr = Ipv4Addr::new(10, 42, 0, 1);
 const NETMASK:   Ipv4Addr = Ipv4Addr::new(255, 255, 255, 0);
-const POOL_BASE: u8 = 50;
+const POOL_FIRST: u8 = 50;
+const POOL_LAST:  u8 = 250;
 const GATEWAY_IP: Ipv4Addr = Ipv4Addr::new(10, 42, 0, 10);
 const LEASE_SECS: u32 = 3600;
 
-const OUI_TI: [u8; 3] = [0x04, 0x25, 0xe8]; // Texas Instruments = gateway BMW (ZGW)
+const OUI_TI: [u8; 3] = [0x04, 0x25, 0xe8]; // Texas Instruments (nodo fisso .10)
 const OUI_LG: [u8; 3] = [0xb4, 0xe3, 0xd0]; // LG = head unit
 
 struct Lease { ip: Ipv4Addr, is_gateway: bool }
+
+static LOG: OnceLock<Mutex<Option<fs::File>>> = OnceLock::new();
+
+/// Log su stderr + file (<stato>.log): il daemon gira nascosto, senza file non
+/// ci sarebbe modo di capire cosa succede su un PC del cliente.
+macro_rules! elog {
+    ($($t:tt)*) => {{
+        let line = format!($($t)*);
+        eprintln!("{line}");
+        if let Some(m) = LOG.get() {
+            if let Ok(mut g) = m.lock() {
+                if let Some(f) = g.as_mut() { let _ = writeln!(f, "{line}"); }
+            }
+        }
+    }};
+}
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
@@ -33,28 +57,55 @@ fn main() {
     let state_file = args.get(2).cloned().unwrap_or_default();
     let stop_file = args.get(3).cloned().unwrap_or_default();
 
-    eprintln!("[enet_dhcpd] interfaccia '{iface}', stato -> {state_file}");
+    if !state_file.is_empty() {
+        let f = fs::OpenOptions::new().create(true).write(true).truncate(true)
+            .open(format!("{state_file}.log")).ok();
+        let _ = LOG.set(Mutex::new(f));
+    }
+    elog!("[enet_dhcpd] v{} scheda '{iface}', stato -> {state_file}", env!("CARGO_PKG_VERSION"));
+    if iface.is_empty() {
+        elog!("[enet_dhcpd] ERRORE: nessuna scheda indicata");
+        std::process::exit(2);
+    }
 
-    // Configura l'interfaccia ENET con l'IP server.
+    // Configura la scheda ENET con l'IP server e attendi che sia attivo.
     configure_iface(&iface);
-    eprintln!("[enet_dhcpd] {iface} = {SERVER_IP}/{NETMASK}");
+    wait_for_server_ip();
+    open_firewall();
+    elog!("[enet_dhcpd] {iface} = {SERVER_IP}/{NETMASK}");
 
-    let sock = UdpSocket::bind(("0.0.0.0", 67)).expect("bind UDP 67 (serve Amministratore)");
+    // Porta 67: tutte le schede (riceve i broadcast); se occupata (es. servizio
+    // Condivisione connessione Internet / Hyper-V) ripiega sull'IP della scheda ENET.
+    let sock = match UdpSocket::bind(("0.0.0.0", 67)) {
+        Ok(s) => s,
+        Err(e) => {
+            elog!("[enet_dhcpd] bind 0.0.0.0:67 fallito ({e}) — provo {SERVER_IP}:67");
+            match UdpSocket::bind((SERVER_IP, 67)) {
+                Ok(s) => s,
+                Err(e2) => {
+                    elog!("[enet_dhcpd] ERRORE: porta DHCP 67 occupata ({e2}). Chiudi altri server DHCP / disattiva Condivisione connessione Internet.");
+                    std::process::exit(3);
+                }
+            }
+        }
+    };
     sock.set_broadcast(true).ok();
     sock.set_read_timeout(Some(Duration::from_millis(800))).ok();
 
-    // CRUCIALE: forza l'output delle risposte sull'interfaccia ENET, non su
-    // quella di default (Wi-Fi). Senza, l'OFFER non raggiunge la centralina.
+    // CRUCIALE: forza l'uscita delle risposte sulla scheda ENET, non su quella
+    // di default (Wi-Fi/LAN). Senza, l'OFFER non raggiunge la centralina.
     bind_socket_to_iface(&sock, &iface);
 
     let mut leases: HashMap<[u8; 6], Lease> = HashMap::new();
-    let mut next_pool: u8 = POOL_BASE;
     let mut buf = [0u8; 2048];
 
-    eprintln!("[enet_dhcpd] in ascolto su porta 67...");
+    // Stato subito su disco: l'app vede il daemon attivo anche senza lease.
+    write_state(&state_file, &iface, &leases);
+
+    elog!("[enet_dhcpd] in ascolto su porta 67...");
     loop {
         if !stop_file.is_empty() && std::path::Path::new(&stop_file).exists() {
-            eprintln!("[enet_dhcpd] stop richiesto — ripristino {iface}");
+            elog!("[enet_dhcpd] stop richiesto — ripristino {iface}");
             reset_iface(&iface);
             let _ = fs::remove_file(&stop_file);
             let _ = fs::remove_file(&state_file);
@@ -65,23 +116,25 @@ fn main() {
             Ok(v) => v,
             Err(_) => continue,
         };
-        if n < 240 { continue; }
+        if n < 240 || buf[0] != 1 { continue; } // solo BOOTREQUEST
         let pkt = &buf[..n];
         let xid = [pkt[4], pkt[5], pkt[6], pkt[7]];
         let bflag = pkt[10] & 0x80 != 0;
+        let ciaddr = Ipv4Addr::new(pkt[12], pkt[13], pkt[14], pkt[15]);
         let mut mac = [0u8; 6];
         mac.copy_from_slice(&pkt[28..34]);
         let opts = parse_opts(pkt);
         let mtype = opts.get(&53).and_then(|v| v.first().copied()).unwrap_or(0);
+        // IP che la centralina chiede/usa già (opzione 50 o ciaddr nei rinnovi).
+        let wanted = opts.get(&50).filter(|v| v.len() == 4)
+            .map(|v| Ipv4Addr::new(v[0], v[1], v[2], v[3]))
+            .or(if ciaddr.is_unspecified() { None } else { Some(ciaddr) });
 
-        let entry_ip = {
-            if let Some(l) = leases.get(&mac) { l.ip } else {
+        let entry_ip = match leases.get(&mac) {
+            Some(l) => l.ip,
+            None => {
                 let is_gw = mac[0..3] == OUI_TI;
-                let ip = if is_gw { GATEWAY_IP } else {
-                    let ip = Ipv4Addr::new(10, 42, 0, next_pool);
-                    next_pool = next_pool.saturating_add(1);
-                    ip
-                };
+                let ip = if is_gw { GATEWAY_IP } else { allocate(&leases, wanted) };
                 leases.insert(mac, Lease { ip, is_gateway: is_gw });
                 ip
             }
@@ -90,12 +143,13 @@ fn main() {
         let vendor = oui_name(&mac);
         match mtype {
             1 => {
-                eprintln!("← DISCOVER {}  [{vendor}] bcast_flag={} -> OFFER {entry_ip}", mac_str(&mac), bflag);
+                elog!("← DISCOVER {}  [{vendor}] bcast_flag={} -> OFFER {entry_ip}", mac_str(&mac), bflag);
                 let reply = build_reply(&xid, &mac, 2, bflag, entry_ip);
                 send_reply(&sock, &reply, bflag, entry_ip, &iface, &mac);
+                write_state(&state_file, &iface, &leases);
             }
             3 => {
-                eprintln!("← REQUEST {}  [{vendor}] -> ACK {entry_ip}", mac_str(&mac));
+                elog!("← REQUEST {}  [{vendor}] -> ACK {entry_ip}", mac_str(&mac));
                 let reply = build_reply(&xid, &mac, 5, bflag, entry_ip);
                 send_reply(&sock, &reply, bflag, entry_ip, &iface, &mac);
                 write_state(&state_file, &iface, &leases);
@@ -103,6 +157,33 @@ fn main() {
             _ => {}
         }
     }
+}
+
+/// Sceglie l'IP per una nuova centralina: quello che già usa/chiede (se valido
+/// e libero), altrimenti il primo libero del pool. Mai .255, mai esaurimento.
+fn allocate(leases: &HashMap<[u8; 6], Lease>, wanted: Option<Ipv4Addr>) -> Ipv4Addr {
+    let taken = |ip: Ipv4Addr| leases.values().any(|l| l.ip == ip);
+    if let Some(w) = wanted {
+        let o = w.octets();
+        if o[0] == 10 && o[1] == 42 && o[2] == 0 && (POOL_FIRST..=POOL_LAST).contains(&o[3]) && !taken(w) {
+            return w;
+        }
+    }
+    for last in POOL_FIRST..=POOL_LAST {
+        let ip = Ipv4Addr::new(10, 42, 0, last);
+        if !taken(ip) { return ip; }
+    }
+    // Pool pieno (oltre 200 centraline viste): riusa ciclicamente.
+    Ipv4Addr::new(10, 42, 0, POOL_FIRST + (leases.len() % (POOL_LAST - POOL_FIRST + 1) as usize) as u8)
+}
+
+/// Attende (max 8s) che l'IP server sia effettivamente assegnato alla scheda.
+fn wait_for_server_ip() {
+    for _ in 0..40 {
+        if UdpSocket::bind((SERVER_IP, 0)).is_ok() { return; }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    elog!("[enet_dhcpd] ATTENZIONE: {SERVER_IP} non risulta assegnato alla scheda");
 }
 
 fn send_reply(sock: &UdpSocket, reply: &[u8], bflag: bool, ip: Ipv4Addr, iface: &str, mac: &[u8; 6]) {
@@ -114,38 +195,76 @@ fn send_reply(sock: &UdpSocket, reply: &[u8], bflag: bool, ip: Ipv4Addr, iface: 
 }
 
 // ─────────────────────────── Windows ────────────────────────────
+/// Esegue un comando di sistema senza finestre console, loggando gli errori.
+#[cfg(windows)]
+fn run(cmd: &str, args: &[&str]) -> bool {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    match std::process::Command::new(cmd).args(args).creation_flags(CREATE_NO_WINDOW).output() {
+        Ok(o) if o.status.success() => true,
+        Ok(o) => {
+            elog!("[enet_dhcpd] '{cmd} {}' fallito: {}{}", args.join(" "),
+                String::from_utf8_lossy(&o.stdout).trim(), String::from_utf8_lossy(&o.stderr).trim());
+            false
+        }
+        Err(e) => { elog!("[enet_dhcpd] '{cmd}' non eseguibile: {e}"); false }
+    }
+}
+/// Indice della scheda: numerico (passato dall'app) oppure ricavato dal nome.
+#[cfg(windows)]
+fn iface_index(iface: &str) -> Option<u32> {
+    if let Ok(i) = iface.trim().parse::<u32>() { return Some(i); }
+    iface_index_windows(iface)
+}
+/// Argomento "name=" per netsh: con l'indice nessun problema di spazi/lingua.
+#[cfg(windows)]
+fn netsh_name(iface: &str) -> String {
+    format!("name={}", iface_index(iface).map(|i| i.to_string()).unwrap_or_else(|| iface.to_string()))
+}
 #[cfg(windows)]
 fn configure_iface(iface: &str) {
-    // netsh interface ipv4 set address name="<iface>" static <ip> <mask>
-    let _ = std::process::Command::new("netsh")
-        .args(["interface", "ipv4", "set", "address",
-               &format!("name={iface}"), "static",
-               &SERVER_IP.to_string(), &NETMASK.to_string()])
-        .status();
+    let name = netsh_name(iface);
+    if !run("netsh", &["interface", "ipv4", "set", "address", &name, "static",
+                       &SERVER_IP.to_string(), &NETMASK.to_string()]) {
+        elog!("[enet_dhcpd] ERRORE: impossibile assegnare {SERVER_IP} alla scheda {iface}");
+    }
 }
 #[cfg(windows)]
 fn reset_iface(iface: &str) {
-    let _ = std::process::Command::new("netsh")
-        .args(["interface", "ipv4", "set", "address",
-               &format!("name={iface}"), "source=dhcp"])
-        .status();
+    let name = netsh_name(iface);
+    let idx = iface_index(iface).map(|i| i.to_string()).unwrap_or_else(|| iface.to_string());
+    run("netsh", &["interface", "ipv4", "delete", "neighbors", &idx]);
+    run("netsh", &["interface", "ipv4", "set", "address", &name, "source=dhcp"]);
 }
 #[cfg(windows)]
 fn add_static_arp(iface: &str, ip: Ipv4Addr, mac: &[u8; 6]) {
-    // netsh interface ipv4 add neighbors "<iface>" <ip> <aa-bb-cc-dd-ee-ff>
-    let _ = std::process::Command::new("netsh")
-        .args(["interface", "ipv4", "add", "neighbors",
-               iface, &ip.to_string(), &mac_str_dash(mac)])
-        .status();
+    // store=active: voce NON persistente (sparisce al riavvio, niente residui).
+    let idx = iface_index(iface).map(|i| i.to_string()).unwrap_or_else(|| iface.to_string());
+    let ip_s = ip.to_string();
+    let mac_s = mac_str_dash(mac);
+    if !run("netsh", &["interface", "ipv4", "add", "neighbors", &idx, &ip_s, &mac_s, "store=active"]) {
+        run("netsh", &["interface", "ipv4", "set", "neighbors", &idx, &ip_s, &mac_s, "store=active"]);
+    }
+}
+/// Regole firewall (idempotenti): DHCP in ingresso + tutto il traffico dalla
+/// subnet ENET. La rete dell'auto è "non identificata" (profilo Pubblico),
+/// senza regole Windows bloccherebbe le richieste della centralina.
+#[cfg(windows)]
+fn open_firewall() {
+    run("netsh", &["advfirewall", "firewall", "delete", "rule", "name=AutoBridge ENET"]);
+    run("netsh", &["advfirewall", "firewall", "add", "rule", "name=AutoBridge ENET",
+                   "dir=in", "action=allow", "protocol=UDP", "localport=67", "profile=any", "enable=yes"]);
+    run("netsh", &["advfirewall", "firewall", "add", "rule", "name=AutoBridge ENET",
+                   "dir=in", "action=allow", "remoteip=10.42.0.0/24", "profile=any", "enable=yes"]);
 }
 #[cfg(windows)]
 fn bind_socket_to_iface(sock: &UdpSocket, iface: &str) {
     use std::os::windows::io::AsRawSocket;
     const IPPROTO_IP: i32 = 0;
     const IP_UNICAST_IF: i32 = 31; // ws2ipdef.h
-    let idx = match iface_index_windows(iface) {
+    let idx = match iface_index(iface) {
         Some(i) => i,
-        None => { eprintln!("[enet_dhcpd] indice interfaccia '{iface}' non trovato"); return; }
+        None => { elog!("[enet_dhcpd] indice scheda '{iface}' non trovato"); return; }
     };
     // IP_UNICAST_IF vuole l'indice in NETWORK byte order (big-endian).
     let be = idx.to_be();
@@ -154,8 +273,8 @@ fn bind_socket_to_iface(sock: &UdpSocket, iface: &str) {
             sock.as_raw_socket() as usize, IPPROTO_IP, IP_UNICAST_IF,
             &be as *const u32 as *const u8, core::mem::size_of::<u32>() as i32,
         );
-        if r != 0 { eprintln!("[enet_dhcpd] IP_UNICAST_IF fallito"); }
-        else { eprintln!("[enet_dhcpd] socket legato a '{iface}' (idx {idx})"); }
+        if r != 0 { elog!("[enet_dhcpd] IP_UNICAST_IF fallito"); }
+        else { elog!("[enet_dhcpd] socket legato alla scheda idx {idx}"); }
     }
 }
 #[cfg(windows)]
@@ -164,32 +283,30 @@ extern "system" {
     #[link_name = "setsockopt"]
     fn win_setsockopt(s: usize, level: i32, optname: i32, optval: *const u8, optlen: i32) -> i32;
 }
-/// Ricava l'indice di interfaccia dal nome amichevole via `netsh`.
+/// Ricava l'indice di interfaccia dal nome amichevole via `netsh` (fallback).
 #[cfg(windows)]
 fn iface_index_windows(iface: &str) -> Option<u32> {
+    use std::os::windows::process::CommandExt;
     let out = std::process::Command::new("netsh")
-        .args(["interface", "ipv4", "show", "interfaces"]).output().ok()?;
+        .args(["interface", "ipv4", "show", "interfaces"])
+        .creation_flags(0x0800_0000).output().ok()?;
     let text = String::from_utf8_lossy(&out.stdout);
     for line in text.lines() {
-        // colonne: Idx  Met  MTU  State  Name...
+        // colonne: Idx  Met  MTU  Stato  Nome...
         let cols: Vec<&str> = line.split_whitespace().collect();
         if cols.len() >= 5 {
             if let Ok(idx) = cols[0].parse::<u32>() {
-                // Il nome è tutto ciò che segue la 5ª colonna (può avere spazi)
-                let name = line.splitn(5, char::is_whitespace)
-                    .nth(4).map(|s| s.trim()).unwrap_or("");
-                // gestisci nomi con spazi: ricostruisci dai cols dalla 5ª in poi
-                let name_full = cols[4..].join(" ");
-                if name == iface || name_full == iface {
-                    return Some(idx);
-                }
+                if cols[4..].join(" ") == iface { return Some(idx); }
             }
         }
     }
     None
 }
 
+
 // ─────────────────────────── Unix (macOS) ────────────────────────────
+#[cfg(unix)]
+fn open_firewall() {} // macOS: nessun firewall in ingresso da configurare
 #[cfg(unix)]
 fn configure_iface(iface: &str) {
     let _ = std::process::Command::new("ifconfig")
@@ -215,7 +332,7 @@ fn bind_socket_to_iface(sock: &UdpSocket, iface: &str) {
         if idx == 0 { return; }
         let r = unix_setsockopt(sock.as_raw_fd(), IPPROTO_IP, IP_BOUND_IF,
             &idx as *const u32 as *const core::ffi::c_void, core::mem::size_of::<u32>() as u32);
-        if r != 0 { eprintln!("[enet_dhcpd] IP_BOUND_IF fallito"); }
+        if r != 0 { elog!("[enet_dhcpd] IP_BOUND_IF fallito"); }
     }
 }
 #[cfg(unix)]
@@ -291,6 +408,11 @@ fn write_state(path: &str, iface: &str, leases: &HashMap<[u8; 6], Lease>) {
         "{{\"iface\":\"{iface}\",\"server_ip\":\"{SERVER_IP}\",\"gateway_ip\":\"{gw}\",\"leases\":[{}]}}",
         items.join(",")
     );
-    let _ = fs::write(path, json);
-    eprintln!("[enet_dhcpd] stato aggiornato — gateway = {gw}");
+    if path.is_empty() { return; }
+    // Scrittura atomica: l'app non legge mai un file a metà.
+    let tmp = format!("{path}.tmp");
+    if fs::write(&tmp, &json).is_ok() && fs::rename(&tmp, path).is_err() {
+        let _ = fs::write(path, &json);
+    }
+    elog!("[enet_dhcpd] stato aggiornato — {} lease, gateway TI = {gw}", leases.len());
 }
